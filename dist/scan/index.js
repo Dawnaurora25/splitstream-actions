@@ -28387,7 +28387,7 @@ __nccwpck_require__.d(__webpack_exports__, {
   qW: () => (/* binding */ scanGitHistory)
 });
 
-// UNUSED EXPORTS: DEFAULT_ALLOWED_REGISTRY_HOSTS, DEFAULT_SEVERITY_THRESHOLD, SEVERITIES, blockingSeveritiesLabel, buildJsonReport, findHighEntropyToken, parseGitLogPatch, parseSeverityThreshold, scanNpmrc, scanText, shannonEntropy
+// UNUSED EXPORTS: DEFAULT_ALLOWED_REGISTRY_HOSTS, DEFAULT_SEVERITY_THRESHOLD, MIN_SUPPRESSION_REASON_LENGTH, SEVERITIES, blockingSeveritiesLabel, buildJsonReport, findHighEntropyToken, parseGitLogPatch, parseSeverityThreshold, scanNpmrc, scanText, shannonEntropy
 
 ;// CONCATENATED MODULE: external "node:child_process"
 const external_node_child_process_namespaceObject = __WEBPACK_EXTERNAL_createRequire(import.meta.url)("node:child_process");
@@ -28623,6 +28623,51 @@ function snippetOf(line) {
     const trimmed = line.trim();
     return trimmed.length > 160 ? `${trimmed.slice(0, 157)}...` : trimmed;
 }
+/** Minimum length of a suppression reason, after trimming. */
+const MIN_SUPPRESSION_REASON_LENGTH = 10;
+const SUPPRESSION_MARKER = /\bsplitstream-scan-ignore(-next-line)?(?=[ \t]|$)[ \t]*([A-Za-z0-9][A-Za-z0-9-]*)?[ \t]*([^\n]*)$/;
+/**
+ * Parses an inline suppression comment on one line, if any:
+ *
+ *   <code>  // splitstream-scan-ignore <rule-id> -- <reason>
+ *   // splitstream-scan-ignore-next-line <rule-id> -- <reason>
+ *
+ * The first form waives `<rule-id>` on its own line, the second on the line
+ * right after it. Exactly one rule is waived per comment, and the reason is
+ * mandatory (at least MIN_SUPPRESSION_REASON_LENGTH chars). Trailing block
+ * comment closers (`*\/`, `-->`) are not part of the reason. A marker with no
+ * rule id, an unknown rule id, no `--` before the reason, or a missing or
+ * too-short reason suppresses nothing and is reported as
+ * `invalid-suppression` (medium). The marker must be followed by whitespace
+ * or end the line, so prose that merely mentions it is not a marker.
+ */
+function parseSuppression(line) {
+    if (!line.includes('splitstream-scan-ignore'))
+        return undefined;
+    const match = SUPPRESSION_MARKER.exec(line);
+    if (match === null)
+        return undefined;
+    const scope = match[1] === undefined ? 'line' : 'next-line';
+    const rule = match[2] ?? '';
+    const rest = (match[3] ?? '').replace(/\s*(?:\*\/|-->)\s*$/, '');
+    if (rest !== '' && !rest.startsWith('--')) {
+        return { valid: false, problem: 'Suppression comment must separate the reason with "--"' };
+    }
+    const reason = rest.replace(/^--/, '').trim();
+    if (rule === '') {
+        return { valid: false, problem: 'Suppression comment must name the rule id it waives' };
+    }
+    if (!SCAN_RULES.some((entry) => entry.id === rule) && !EXTRA_SUPPRESSIBLE_RULES.includes(rule)) {
+        return { valid: false, problem: `Suppression comment names unknown rule "${rule}"` };
+    }
+    if (reason.length < MIN_SUPPRESSION_REASON_LENGTH) {
+        return {
+            valid: false,
+            problem: `Suppression of ${rule} needs a reason ("-- <why this is safe>", at least ${MIN_SUPPRESSION_REASON_LENGTH} chars)`,
+        };
+    }
+    return { valid: true, scope, rule, reason };
+}
 /**
  * Scans one text payload and returns every rule match.
  *
@@ -28632,6 +28677,8 @@ function snippetOf(line) {
  * (`scan-limit` / `scan-timeout`) so unscanned content is reported, never
  * silently treated as clean.
  */
+/** Line-level rules outside SCAN_RULES that a suppression comment may name. */
+const EXTRA_SUPPRESSIBLE_RULES = ['high-entropy-string'];
 function scanText(file, content, options = {}) {
     const maxLineLength = options.maxLineLength ?? 10_000;
     const maxScanMs = options.maxScanMsPerFile ?? 1_000;
@@ -28667,10 +28714,40 @@ function scanText(file, content, options = {}) {
                 snippet: snippetOf(rawLine),
             });
         }
+        const marker = parseSuppression(rawLine);
+        if (marker !== undefined && !marker.valid) {
+            findings.push({
+                file,
+                line: i + 1,
+                rule: 'invalid-suppression',
+                severity: 'medium',
+                message: marker.problem,
+                snippet: snippetOf(rawLine),
+            });
+        }
+        const previous = i > 0 ? parseSuppression(lines[i - 1]) : undefined;
+        const active = [
+            marker?.valid && marker.scope === 'line' ? marker : undefined,
+            previous?.valid && previous.scope === 'next-line' ? previous : undefined,
+        ].filter((entry) => entry !== undefined);
         for (const rule of SCAN_RULES) {
             rule.pattern.lastIndex = 0;
             if (!rule.pattern.test(line))
                 continue;
+            const suppression = active.find((entry) => entry.rule === rule.id);
+            if (suppression !== undefined) {
+                // Kept as a low (non-blocking) finding so reviewers still see what
+                // was waived and why in annotations and the job summary.
+                findings.push({
+                    file,
+                    line: i + 1,
+                    rule: 'suppressed',
+                    severity: 'low',
+                    message: `${rule.id} (${rule.severity}) suppressed: ${suppression.reason}`,
+                    snippet: snippetOf(line),
+                });
+                continue;
+            }
             findings.push({
                 file,
                 line: i + 1,
@@ -28682,7 +28759,18 @@ function scanText(file, content, options = {}) {
         }
         if (checkEntropy) {
             const token = findHighEntropyToken(line);
-            if (token !== undefined) {
+            const suppression = active.find((entry) => entry.rule === 'high-entropy-string');
+            if (token !== undefined && suppression !== undefined) {
+                findings.push({
+                    file,
+                    line: i + 1,
+                    rule: 'suppressed',
+                    severity: 'low',
+                    message: `high-entropy-string (medium) suppressed: ${suppression.reason}`,
+                    snippet: snippetOf(line),
+                });
+            }
+            else if (token !== undefined) {
                 findings.push({
                     file,
                     line: i + 1,
