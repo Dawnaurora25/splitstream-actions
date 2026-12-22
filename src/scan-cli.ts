@@ -30,7 +30,7 @@ const findings: Finding[] = scanDirectory(args.root);
 if (args.history) {
   findings.push(...scanGitHistory(args.root, args.range ? { range: args.range } : {}));
 }
-const blocking = findings.filter(isBlocking);
+const blocking = findings.filter((finding) => isBlocking(finding));
 
 for (const finding of findings) {
   const level = isBlocking(finding) ? 'error' : 'warning';

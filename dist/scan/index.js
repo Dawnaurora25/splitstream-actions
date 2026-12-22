@@ -28297,7 +28297,7 @@ const findings = (0,_scanner_js__WEBPACK_IMPORTED_MODULE_4__/* .scanDirectory */
 if (args.history) {
     findings.push(...(0,_scanner_js__WEBPACK_IMPORTED_MODULE_4__/* .scanGitHistory */ .qW)(args.root, args.range ? { range: args.range } : {}));
 }
-const blocking = findings.filter(_scanner_js__WEBPACK_IMPORTED_MODULE_4__/* .isBlocking */ .Us);
+const blocking = findings.filter((finding) => (0,_scanner_js__WEBPACK_IMPORTED_MODULE_4__/* .isBlocking */ .Us)(finding));
 for (const finding of findings) {
     const level = (0,_scanner_js__WEBPACK_IMPORTED_MODULE_4__/* .isBlocking */ .Us)(finding) ? 'error' : 'warning';
     console.log(`::${level} file=${finding.file},line=${finding.line},title=${finding.rule}::${(0,_scanner_js__WEBPACK_IMPORTED_MODULE_4__/* .formatFinding */ .tf)(finding)}`);
@@ -28337,7 +28337,7 @@ __nccwpck_require__.d(__webpack_exports__, {
   qW: () => (/* binding */ scanGitHistory)
 });
 
-// UNUSED EXPORTS: DEFAULT_ALLOWED_REGISTRY_HOSTS, findHighEntropyToken, parseGitLogPatch, scanNpmrc, scanText, shannonEntropy
+// UNUSED EXPORTS: DEFAULT_ALLOWED_REGISTRY_HOSTS, DEFAULT_SEVERITY_THRESHOLD, SEVERITIES, blockingSeveritiesLabel, findHighEntropyToken, parseGitLogPatch, parseSeverityThreshold, scanNpmrc, scanText, shannonEntropy
 
 ;// CONCATENATED MODULE: external "node:child_process"
 const external_node_child_process_namespaceObject = __WEBPACK_EXTERNAL_createRequire(import.meta.url)("node:child_process");
@@ -28768,8 +28768,37 @@ function scanGitHistory(repoDir, options = {}) {
     }
     return findings;
 }
-function isBlocking(finding) {
-    return finding.severity === 'high' || finding.severity === 'critical';
+/** Severities from least to most severe. */
+const SEVERITIES = ['low', 'medium', 'high', 'critical'];
+/** Findings at or above this severity block a run unless configured otherwise. */
+const DEFAULT_SEVERITY_THRESHOLD = 'high';
+/**
+ * Parses the severity threshold input (case-insensitive, surrounding
+ * whitespace ignored). Empty means the default (`high`). Anything other than
+ * low, medium, high, or critical throws, so a typo never silently loosens the
+ * scan.
+ */
+function parseSeverityThreshold(value) {
+    const normalized = (value ?? '').trim().toLowerCase();
+    if (normalized === '')
+        return DEFAULT_SEVERITY_THRESHOLD;
+    if (!SEVERITIES.includes(normalized)) {
+        throw new Error(`invalid malware scan severity threshold "${value}" (expected one of ${SEVERITIES.join(', ')})`);
+    }
+    return normalized;
+}
+/** The severities that block at `threshold`, joined for messages: "high/critical". */
+function blockingSeveritiesLabel(threshold = DEFAULT_SEVERITY_THRESHOLD) {
+    return SEVERITIES.slice(SEVERITIES.indexOf(threshold)).join('/');
+}
+/**
+ * True when the finding's severity is at or above `threshold` (default
+ * `high`, i.e. high and critical block; `medium` also blocks medium findings;
+ * `critical` blocks only critical ones). Findings below the threshold are
+ * warnings only.
+ */
+function isBlocking(finding, threshold = DEFAULT_SEVERITY_THRESHOLD) {
+    return SEVERITIES.indexOf(finding.severity) >= SEVERITIES.indexOf(threshold);
 }
 function formatFinding(finding) {
     const at = finding.commit ? ` (commit ${finding.commit.slice(0, 12)})` : '';
@@ -28784,14 +28813,14 @@ function escapeTableCell(value) {
  * (`core.summary`), so reviewers see them on the run page. Rows are capped;
  * any overflow is reported as a count, never silently dropped.
  */
-function renderFindingsSummaryMarkdown(findings, maxRows = 50) {
+function renderFindingsSummaryMarkdown(findings, maxRows = 50, threshold = DEFAULT_SEVERITY_THRESHOLD) {
     const lines = ['## Malware scan findings', ''];
     if (findings.length === 0) {
         lines.push('No findings.');
         return lines.join('\n');
     }
-    const blocking = findings.filter(isBlocking).length;
-    lines.push(`${findings.length} finding(s), ${blocking} blocking (high/critical).`, '', '| File | Line | Severity | Rule | Message |', '| --- | ---: | --- | --- | --- |');
+    const blocking = findings.filter((finding) => isBlocking(finding, threshold)).length;
+    lines.push(`${findings.length} finding(s), ${blocking} blocking (${blockingSeveritiesLabel(threshold)}).`, '', '| File | Line | Severity | Rule | Message |', '| --- | ---: | --- | --- | --- |');
     for (const finding of findings.slice(0, maxRows)) {
         lines.push(`| ${escapeTableCell(finding.file)} | ${finding.line} | ${finding.severity} | ` +
             `${escapeTableCell(finding.rule)} | ${escapeTableCell(finding.message)} |`);
