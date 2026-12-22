@@ -28232,8 +28232,15 @@ function toSarif(findings, toolVersion = '0.1.0') {
 /* harmony export */ __nccwpck_require__.d(__webpack_exports__, {
 /* harmony export */   m: () => (/* binding */ parseScanArgs)
 /* harmony export */ });
+/**
+ * Parses the scan CLI arguments: an optional root directory (default `cwd`),
+ * `--history[=<range>]`, `--sarif <file>`, `--format text|json` and
+ * `--output <path>` (each value flag also as `--flag=value`). Unknown flags,
+ * unsupported formats, missing values and a second root are errors.
+ */
 function parseScanArgs(argv, cwd) {
     const args = { root: cwd, history: false };
+    let rootSet = false;
     for (let i = 0; i < argv.length; i++) {
         const arg = argv[i];
         if (arg === '--history')
@@ -28250,10 +28257,29 @@ function parseScanArgs(argv, cwd) {
         }
         else if (arg.startsWith('--sarif='))
             args.sarif = arg.slice('--sarif='.length);
+        else if (arg === '--format' || arg.startsWith('--format=') || arg === '--output' || arg.startsWith('--output=')) {
+            const [flag, inline] = arg.split(/=(.*)/s, 2);
+            const value = inline ?? argv[++i];
+            if (value === undefined || value === '')
+                throw new Error(`${flag} requires a value`);
+            if (flag === '--format') {
+                if (value !== 'text' && value !== 'json') {
+                    throw new Error(`unsupported --format "${value}" (expected text or json)`);
+                }
+                args.format = value;
+            }
+            else {
+                args.output = value;
+            }
+        }
         else if (arg.startsWith('--'))
             throw new Error(`unknown option ${arg}`);
-        else
+        else if (!rootSet) {
             args.root = arg;
+            rootSet = true;
+        }
+        else
+            throw new Error(`unexpected argument ${arg}`);
     }
     return args;
 }
@@ -28282,29 +28308,52 @@ __nccwpck_require__.a(module, async (__webpack_handle_async_dependencies__, __we
 /**
  * Standalone runner for the malware scanner.
  *
- *   npm run scan -- [root] [--history[=<range>]] [--sarif <file>]
+ *   npm run scan -- [root] [--history[=<range>]] [--sarif <file>] [--format text|json] [--output <path>]
  *
  * CI runs it on every pull request (`npm run scan`). `--history` also scans
  * every line ever added in git history (default: all refs), so a secret that
  * was later deleted is still reported. `--sarif <file>` writes the findings
- * as SARIF 2.1.0 for GitHub code scanning. Exits 1 when any high or critical
- * finding is present; low/medium findings are annotations only. When running
- * in GitHub Actions, a markdown table of findings is also written to the job
- * summary (`core.summary`) so reviewers see them on the run page.
+ * as SARIF 2.1.0 for GitHub code scanning. `--format json` prints a JSON
+ * report ({ version, total, blocking, findings[] }, each finding with file,
+ * line, rule, severity, message) to stdout instead of annotations; status
+ * lines then go to stderr. `--output <path>` also writes the JSON report to
+ * <path> (any format). Exits 1 when any high or critical finding is present;
+ * low/medium findings are annotations only. When running in GitHub Actions, a
+ * markdown table of findings is also written to the job summary
+ * (`core.summary`) so reviewers see them on the run page.
  */
-const args = (0,_scan_args_js__WEBPACK_IMPORTED_MODULE_5__/* .parseScanArgs */ .m)(node_process__WEBPACK_IMPORTED_MODULE_2___default().argv.slice(2), node_process__WEBPACK_IMPORTED_MODULE_2___default().cwd());
+let args;
+try {
+    args = (0,_scan_args_js__WEBPACK_IMPORTED_MODULE_5__/* .parseScanArgs */ .m)(node_process__WEBPACK_IMPORTED_MODULE_2___default().argv.slice(2), node_process__WEBPACK_IMPORTED_MODULE_2___default().cwd());
+}
+catch (error) {
+    console.error(`scan: ${error.message}`);
+    console.error('usage: scan [root] [--history[=<range>]] [--sarif <file>] [--format text|json] [--output <path>]');
+    node_process__WEBPACK_IMPORTED_MODULE_2___default().exit(2);
+}
 const findings = (0,_scanner_js__WEBPACK_IMPORTED_MODULE_4__/* .scanDirectory */ .vc)(args.root);
 if (args.history) {
     findings.push(...(0,_scanner_js__WEBPACK_IMPORTED_MODULE_4__/* .scanGitHistory */ .qW)(args.root, args.range ? { range: args.range } : {}));
 }
 const blocking = findings.filter((finding) => (0,_scanner_js__WEBPACK_IMPORTED_MODULE_4__/* .isBlocking */ .Us)(finding));
-for (const finding of findings) {
-    const level = (0,_scanner_js__WEBPACK_IMPORTED_MODULE_4__/* .isBlocking */ .Us)(finding) ? 'error' : 'warning';
-    console.log(`::${level} file=${finding.file},line=${finding.line},title=${finding.rule}::${(0,_scanner_js__WEBPACK_IMPORTED_MODULE_4__/* .formatFinding */ .tf)(finding)}`);
+const json = args.format === 'json';
+// In JSON mode stdout carries only the report; status lines go to stderr.
+const status = json ? console.error : console.log;
+if (json) {
+    node_process__WEBPACK_IMPORTED_MODULE_2___default().stdout.write((0,_scanner_js__WEBPACK_IMPORTED_MODULE_4__/* .renderFindingsJson */ .lg)(findings));
+}
+else {
+    for (const finding of findings) {
+        const level = (0,_scanner_js__WEBPACK_IMPORTED_MODULE_4__/* .isBlocking */ .Us)(finding) ? 'error' : 'warning';
+        console.log(`::${level} file=${finding.file},line=${finding.line},title=${finding.rule}::${(0,_scanner_js__WEBPACK_IMPORTED_MODULE_4__/* .formatFinding */ .tf)(finding)}`);
+    }
+}
+if (args.output !== undefined) {
+    (0,node_fs__WEBPACK_IMPORTED_MODULE_1__.writeFileSync)(args.output, (0,_scanner_js__WEBPACK_IMPORTED_MODULE_4__/* .renderFindingsJson */ .lg)(findings));
 }
 if (args.sarif) {
     (0,node_fs__WEBPACK_IMPORTED_MODULE_1__.writeFileSync)(args.sarif, `${JSON.stringify((0,_sarif_js__WEBPACK_IMPORTED_MODULE_3__/* .toSarif */ .z)(findings), null, 2)}\n`);
-    console.log(`wrote SARIF to ${args.sarif}`);
+    status(`wrote SARIF to ${args.sarif}`);
 }
 if ((node_process__WEBPACK_IMPORTED_MODULE_2___default().env).GITHUB_STEP_SUMMARY) {
     await _actions_core__WEBPACK_IMPORTED_MODULE_0__/* .summary */ .z.addRaw((0,_scanner_js__WEBPACK_IMPORTED_MODULE_4__/* .renderFindingsSummaryMarkdown */ .uY)(findings), true).write();
@@ -28315,7 +28364,7 @@ if (blocking.length > 0) {
     (node_process__WEBPACK_IMPORTED_MODULE_2___default().exitCode) = 1;
 }
 else {
-    console.log(`malware scan OK: ${findings.length} low/medium finding(s) in ${scope}`);
+    status(`malware scan OK: ${findings.length} low/medium finding(s) in ${scope}`);
 }
 
 __webpack_async_result__();
@@ -28332,12 +28381,13 @@ __nccwpck_require__.d(__webpack_exports__, {
   wF: () => (/* binding */ SCAN_RULES),
   tf: () => (/* binding */ formatFinding),
   Us: () => (/* binding */ isBlocking),
+  lg: () => (/* binding */ renderFindingsJson),
   uY: () => (/* binding */ renderFindingsSummaryMarkdown),
   vc: () => (/* binding */ scanDirectory),
   qW: () => (/* binding */ scanGitHistory)
 });
 
-// UNUSED EXPORTS: DEFAULT_ALLOWED_REGISTRY_HOSTS, DEFAULT_SEVERITY_THRESHOLD, SEVERITIES, blockingSeveritiesLabel, findHighEntropyToken, parseGitLogPatch, parseSeverityThreshold, scanNpmrc, scanText, shannonEntropy
+// UNUSED EXPORTS: DEFAULT_ALLOWED_REGISTRY_HOSTS, DEFAULT_SEVERITY_THRESHOLD, SEVERITIES, blockingSeveritiesLabel, buildJsonReport, findHighEntropyToken, parseGitLogPatch, parseSeverityThreshold, scanNpmrc, scanText, shannonEntropy
 
 ;// CONCATENATED MODULE: external "node:child_process"
 const external_node_child_process_namespaceObject = __WEBPACK_EXTERNAL_createRequire(import.meta.url)("node:child_process");
@@ -28829,6 +28879,23 @@ function renderFindingsSummaryMarkdown(findings, maxRows = 50, threshold = DEFAU
         lines.push('', `…and ${findings.length - maxRows} more finding(s) not shown.`);
     }
     return lines.join('\n');
+}
+/**
+ * Builds the JSON report for tooling. Each finding carries exactly file, line,
+ * rule, severity, and message; snippets are left out so leaked secrets are
+ * never copied into a report artifact. Findings keep scan order.
+ */
+function buildJsonReport(findings) {
+    return {
+        version: 1,
+        total: findings.length,
+        blocking: findings.filter((finding) => isBlocking(finding)).length,
+        findings: findings.map(({ file, line, rule, severity, message }) => ({ file, line, rule, severity, message })),
+    };
+}
+/** Serializes the JSON report (pretty-printed, trailing newline). */
+function renderFindingsJson(findings) {
+    return `${JSON.stringify(buildJsonReport(findings), null, 2)}\n`;
 }
 
 

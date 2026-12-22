@@ -105994,6 +105994,23 @@ function renderFindingsSummaryMarkdown(findings, maxRows = 50, threshold = DEFAU
     }
     return lines.join('\n');
 }
+/**
+ * Builds the JSON report for tooling. Each finding carries exactly file, line,
+ * rule, severity, and message; snippets are left out so leaked secrets are
+ * never copied into a report artifact. Findings keep scan order.
+ */
+function buildJsonReport(findings) {
+    return {
+        version: 1,
+        total: findings.length,
+        blocking: findings.filter((finding) => isBlocking(finding)).length,
+        findings: findings.map(({ file, line, rule, severity, message }) => ({ file, line, rule, severity, message })),
+    };
+}
+/** Serializes the JSON report (pretty-printed, trailing newline). */
+function renderFindingsJson(findings) {
+    return `${JSON.stringify(buildJsonReport(findings), null, 2)}\n`;
+}
 
 ;// CONCATENATED MODULE: ./src/index.ts
 

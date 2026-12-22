@@ -584,3 +584,39 @@ export function renderFindingsSummaryMarkdown(
   }
   return lines.join('\n');
 }
+
+/** One finding in the machine-readable JSON report. */
+export interface JsonReportFinding {
+  file: string;
+  line: number;
+  rule: string;
+  severity: Severity;
+  message: string;
+}
+
+/** Machine-readable scan report, emitted by `scan --format json`. */
+export interface JsonReport {
+  version: 1;
+  total: number;
+  blocking: number;
+  findings: JsonReportFinding[];
+}
+
+/**
+ * Builds the JSON report for tooling. Each finding carries exactly file, line,
+ * rule, severity, and message; snippets are left out so leaked secrets are
+ * never copied into a report artifact. Findings keep scan order.
+ */
+export function buildJsonReport(findings: Finding[]): JsonReport {
+  return {
+    version: 1,
+    total: findings.length,
+    blocking: findings.filter((finding) => isBlocking(finding)).length,
+    findings: findings.map(({ file, line, rule, severity, message }) => ({ file, line, rule, severity, message })),
+  };
+}
+
+/** Serializes the JSON report (pretty-printed, trailing newline). */
+export function renderFindingsJson(findings: Finding[]): string {
+  return `${JSON.stringify(buildJsonReport(findings), null, 2)}\n`;
+}
