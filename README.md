@@ -331,6 +331,7 @@ See [`action.yml`](action.yml) for the full reference. Key inputs:
 | `cycle_id` | cycle 0 / dry runs | Cycle id for the manifest and relay; otherwise inferred from the committed `manifests/` audit trail (last cycle + 1). |
 | `since` | cycle 0 / dry runs | Cycle start boundary (ISO 8601); otherwise taken from the last committed manifest's `generatedAt`. |
 | `dry_run` | no | Compute manifest + Merkle root only; skip queries and relay. |
+| `simulate_relay` | no | Relay dry-run: run against the chain, then simulate `post_cycle_root` and report success and the resource fee — never signed or submitted. Not combinable with `dry_run`. |
 | `config_path` | no | Path to the registry (default `.github/splitstream.yml`). |
 | `rpc_url` | no | Soroban RPC override; defaults from `network`. |
 | `manifest_dir` | no | Manifest output dir (default `manifests`). |
@@ -338,7 +339,10 @@ See [`action.yml`](action.yml) for the full reference. Key inputs:
 | `max_fee` | no | Maximum total fee (stroops) the relay may pay for `post_cycle_root`, including a fee-bump outer fee; the run fails before signing above the cap (default `10000000` = 1 XLM). |
 | `exclude_authors` | no | Optional comma-separated list of GitHub handles whose merged PRs are excluded from issue counts and the payout denominator (e.g. maintainer cleanup PRs). |
 
-Outputs: `cycle_id`, `manifest_path`, `merkle_root`, `dust_remainder`, `dry_run`, `unregistered_contributors`.
+Outputs: `cycle_id`, `manifest_path`, `merkle_root`, `dust_remainder`, `dry_run`
+(`true` whenever nothing was posted on-chain), `relay_simulated`,
+`simulated_resource_fee` (only with `simulate_relay`), and
+`unregistered_contributors`.
 
 ### Secrets / environment
 
