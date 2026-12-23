@@ -24,6 +24,7 @@ function relayOpts(server: rpc.Server, keypair = Keypair.random(), network: 'tes
     vault: VAULT,
     keypair,
     expectedOracleAccount: keypair.publicKey(),
+    expectedVaultContract: VAULT.contractId(),
     networkPassphrase: networkPassphrase(network),
     cycleId: 7,
     root: ROOT,

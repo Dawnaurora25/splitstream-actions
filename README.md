@@ -186,11 +186,13 @@ GITHUB_TOKEN / ORACLE_SECRET ┘                                                
    submits via Soroban RPC, **polls until the transaction lands**, and fails the
    run if it doesn't. Before any RPC call, the configured secret is asserted to
    resolve to the registry's `oracleAccount` — a mismatch fails loudly instead of
-      relaying from the wrong identity. Before signing, the ScVal bytes in the
-   transaction envelope are pinned byte-for-byte against the Merkle root
-   buffer, and the total fee must fit under the `max_fee` input (default
-   10,000,000 stroops = 1 XLM) so a fee spike cannot drain the oracle account.
-   The tx hash + ledger are written to the job
+      relaying from the wrong identity — and the relay target's contract id is
+   asserted to equal the registry's `vaultContract` before anything is signed,
+   so a typo or stale vault id cannot reach the wrong contract. Before signing,
+   the ScVal bytes in the transaction envelope are pinned byte-for-byte against
+   the Merkle root buffer, and the total fee must fit under the `max_fee` input
+   (default 10,000,000 stroops = 1 XLM) so a fee spike cannot drain the oracle
+   account. The tx hash + ledger are written to the job
    summary. An optional `FEE_BUMP_SECRET_KEY` wraps the tx in a fee bump when
    the relay account's own balance is a concern — the bump's outer fee is
    capped by `max_fee` too. Once the transaction lands, the

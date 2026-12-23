@@ -105401,7 +105401,10 @@ function assertTransactionSource(tx, expectedSource) {
  * public key is asserted to match the registry's `oracleAccount` — relaying
  * from the wrong identity means either the wrong secret was configured or the
  * registry is stale, and either way the on-chain post would be signed by an
- * unauthorized account. The root ScVal in the built transaction is pinned
+ * unauthorized account. The relay target's contract id is also asserted to
+ * equal the registry's `vaultContract` before anything is signed, so a typo or
+ * stale vault id cannot reach the wrong contract. The root ScVal in the built
+ * transaction is pinned
  * byte-for-byte against the Merkle root buffer ({@link assertRootArgPinned})
  * before signing, and the total fee the transaction will cost is capped at
  * `maxFee` (default {@link DEFAULT_MAX_FEE}) so a fee spike cannot drain the
@@ -105546,9 +105549,18 @@ async function simulateCycleRoot(opts) {
  * exercise exactly the same transaction.
  */
 async function buildPostCycleRootTx(opts) {
-    const { server, vault, keypair, expectedOracleAccount, networkPassphrase, cycleId, root, totalAmount } = opts;
+    const { server, vault, keypair, expectedOracleAccount, expectedVaultContract, networkPassphrase, cycleId, root, totalAmount, } = opts;
     if (root.length !== 32) {
         throw new RelayError(`merkle root must be exactly 32 bytes, got ${root.length}`);
+    }
+    // Vault preflight — before any RPC call or signature. A typo'd or stale
+    // vaultContract in the registry (or the wrong Contract target being relayed
+    // to) must fail here, not after a confirmed transaction hits the wrong
+    // contract. Every relay path goes through this function.
+    const actualVaultContract = vault.contractId();
+    if (actualVaultContract !== expectedVaultContract) {
+        throw new RelayError(`vault contract id mismatch: relay target is ${actualVaultContract}, ` +
+            `but the registry's vaultContract is ${expectedVaultContract}; refusing to sign or relay`);
     }
     // Oracle self-verification — before any RPC call. A mismatch means the
     // configured ORACLE_SECRET_KEY does not belong to the registered oracle
@@ -106476,6 +106488,7 @@ async function main() {
             vault,
             keypair,
             expectedOracleAccount: registry.oracleAccount,
+            expectedVaultContract: registry.vaultContract,
             networkPassphrase: networkPassphrase(registry.network),
             cycleId,
             root: merkle.root,
@@ -106509,6 +106522,7 @@ async function main() {
         vault,
         keypair,
         expectedOracleAccount: registry.oracleAccount,
+        expectedVaultContract: registry.vaultContract,
         networkPassphrase: networkPassphrase(registry.network),
         cycleId,
         root: merkle.root,
