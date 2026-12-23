@@ -274,11 +274,9 @@ async function main(): Promise<void> {
     }
   }
 
-  const { countsByGithub, unregistered, excluded } = countIssuesByContributor(
-    contributions,
-    registry,
-    { excludedAuthors },
-  );
+  const { countsByGithub, unregistered, excluded, warnings: countWarnings } =
+    countIssuesByContributor(contributions, registry, { excludedAuthors });
+  for (const warning of countWarnings) core.warning(warning);
   if (excluded.length > 0) {
     core.info(
       `excluded PR authors (via exclude_authors): ${excluded
@@ -357,6 +355,7 @@ async function main(): Promise<void> {
       vault,
       keypair,
       expectedOracleAccount: registry.oracleAccount,
+      expectedVaultContract: registry.vaultContract,
       networkPassphrase: networkPassphrase(registry.network),
       cycleId,
       root: merkle.root,
@@ -393,6 +392,7 @@ async function main(): Promise<void> {
     vault,
     keypair,
     expectedOracleAccount: registry.oracleAccount,
+    expectedVaultContract: registry.vaultContract,
     networkPassphrase: networkPassphrase(registry.network),
     cycleId,
     root: merkle.root,

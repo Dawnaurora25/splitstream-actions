@@ -160,6 +160,7 @@ describe('relay poll status handling (unit)', () => {
       vault: new Contract(VAULT_CONTRACT),
       keypair,
       expectedOracleAccount: keypair.publicKey(),
+      expectedVaultContract: VAULT_CONTRACT,
       networkPassphrase: networkPassphrase('testnet'),
       cycleId: 1,
       root,

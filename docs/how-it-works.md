@@ -70,8 +70,10 @@ One workflow run closes one cycle. Everything below happens inside
    missing from the registry are warned about, paid nothing, and listed in the
    `unregistered_contributors` output (a sorted, deduplicated, case-insensitive
    JSON array of `{ github, issues, repos[] }` with sorted repos) and the job
-   summary, alongside the existing warning logs. A merged revert PR never
-   un-counts the issues it undoes — see [Revert PRs](#revert-prs) below.
+   summary. If the same issue is referenced as closed by PRs from different
+   authors, the run warns with the issue key and the claiming authors/PRs —
+   such competing claims can inflate `totalIssuesClosed` and need review before
+   payout.
 5. **Compute shares**. `computePayouts()` (`src/manifest.ts`) applies the payout
    rule below. A pool that is not a positive integer, or a cycle in which no
    issue was closed, throws instead of producing a distribution.
@@ -197,7 +199,7 @@ Set `repos` to exactly the repos whose merged PRs should pay out of this
 treasury. A repo left out of the list contributes nothing, and no warning is
 emitted for it.
 
-## Oracle self-verification
+## Oracle and vault preflight
 
 Before any RPC call, `relayCycleRoot()` asserts that the configured
 `ORACLE_SECRET_KEY` resolves to the exact `oracleAccount` declared in the
@@ -206,13 +208,21 @@ registry, and throws when it does not:
 > oracle identity mismatch: ORACLE_SECRET_KEY resolves to G..., but the
 > registry's oracleAccount is G...; refusing to relay
 
+It also asserts that the `Contract` being relayed has the exact contract id
+declared as `vaultContract` in the registry, before any signature is produced:
+
+> vault contract id mismatch: relay target is C..., but the registry's
+> vaultContract is C...; refusing to sign or relay
+
 This matters in both directions. A stale registry means the cycle was computed
 under a contributor set that no longer matches the deployed config, and relaying
 from the wrong identity means signing a root the contract's oracle gate would
 reject — or, worse, signing with a key that was never intended to hold that
-authority. There is no override flag: the check runs in `relayCycleRoot` itself,
-so every relay path goes through it. See [SECURITY.md](../SECURITY.md) for the
-secret-handling rules around this keypair.
+authority. A typo'd vault contract id would otherwise only surface after a
+confirmed transaction hit the wrong contract. There is no override flag: both
+checks run in `relayCycleRoot` itself, so every relay path goes through them.
+See [SECURITY.md](../SECURITY.md) for the secret-handling rules around this
+keypair.
 
 ## The window boundary is compared as epochs, not strings
 
