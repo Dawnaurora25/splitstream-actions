@@ -73,7 +73,7 @@ src/registry.ts              loads + validates splitstream.yml
 src/ingest.ts                Octokit: merged PRs + closing refs (no label reading)
 src/counts.ts                distinct closed issues per contributor
 src/manifest.ts              floor payout formula + dust remainder + manifest
-src/merkle.ts                leaf XDR hashing + sorted-pair tree
+src/merkle.ts                leaf XDR hashing, sorted-pair tree, proof gen + verify
 src/relay.ts                 Soroban RPC: cycle query, build/sign/submit/confirm
 schemas/splitstream.schema.ts  zod schema (exported for reuse/tests)
 schemas/distribution-manifest.schema.json  JSON Schema for distribution manifests
