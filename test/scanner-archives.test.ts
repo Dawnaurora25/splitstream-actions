@@ -190,4 +190,3 @@ describe('archive member scanning (#51)', () => {
     }
   });
 });
-EOF
