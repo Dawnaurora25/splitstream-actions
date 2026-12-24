@@ -1,7 +1,6 @@
 import { execFileSync } from 'node:child_process';
-import { lstatSync, readdirSync, readFileSync } from 'node:fs';
-import { basename, join, relative } from 'node:path';
-import { gunzipSync, inflateRawSync } from 'node:zlib';
+import { lstatSync, readdirSync, readFileSync, readlinkSync, realpathSync } from 'node:fs';
+import { basename, dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
 
 /**
  * Malware protection scanner.
@@ -95,7 +94,8 @@ const ENTROPY_SKIP_FILES = new Set([
   'go.sum',
 ]);
 
-const DEFAULT_IGNORE = [
+/** Paths the tree walk skips by default, before any caller-supplied ignore. */
+export const DEFAULT_IGNORE = [
   '.git/',
   'node_modules/',
   'dist/',
@@ -103,7 +103,8 @@ const DEFAULT_IGNORE = [
   'src/scanner.ts',
   'test/scanner.test.ts',
   'test/scanner-extensions.test.ts',
-  'test/scanner-archives.test.ts',
+  'test/incremental.test.ts',
+  'test/symlinks.test.ts',
   'test/fixtures/',
 ];
 
@@ -488,367 +489,165 @@ export function scanText(file: string, content: string, options: ScanOptions = {
   return findings;
 }
 
-function isIgnored(relPath: string, ignores: string[]): boolean {
+/** True when a '/'-normalized repository-relative path matches an ignore entry. */
+export function isIgnored(relPath: string, ignores: string[]): boolean {
   const normalized = relPath.split('\\').join('/');
   return ignores.some((entry) => normalized === entry || normalized.startsWith(entry) || normalized.includes(entry));
 }
 
-type ArchiveKind = 'zip' | 'tar' | 'tar.gz';
+/** Where a symbolic link's target lands relative to the scanned repository. */
+export type SymlinkScope = 'internal' | 'external' | 'unresolved';
 
-interface ArchiveBudget {
-  members: number;
-  bytes: number;
+/** One symbolic link found during a scan. The link is reported, never followed. */
+export interface SymlinkReport {
+  /** Repository-relative, '/'-normalized path of the link itself. */
+  path: string;
+  /** Target exactly as stored in the link (relative or absolute). */
+  target: string;
+  /** Repository-relative path the link resolves to; null when unresolved. */
+  resolvedPath: string | null;
+  /** `internal` (inside the repository), `external` (escapes it), `unresolved`. */
+  scope: SymlinkScope;
+  /** True when the resolved target does not exist. */
+  broken: boolean;
 }
 
-function archiveLimit(file: string, message: string, snippet: string): Finding {
-  return {
-    file,
-    line: 1,
-    rule: 'archive-limit',
-    severity: 'low',
-    message,
-    snippet: snippetOf(snippet),
-  };
+/** Maximum links followed when resolving a chained link before calling it unresolved. */
+export const MAX_SYMLINK_CHAIN = 32;
+
+function isWithin(rootAbs: string, candidateAbs: string): boolean {
+  const rel = relative(rootAbs, candidateAbs);
+  return rel === '' || (rel !== '..' && !rel.startsWith(`..${sep}`) && !isAbsolute(rel));
 }
 
-function hasZipMagic(buffer: Buffer): boolean {
-  if (buffer.length < 4 || buffer[0] !== 0x50 || buffer[1] !== 0x4b) return false;
-  const third = buffer[2];
-  const fourth = buffer[3];
-  return (
-    (third === 0x03 && fourth === 0x04) ||
-    (third === 0x05 && fourth === 0x06) ||
-    (third === 0x07 && fourth === 0x08)
-  );
+/** True when `candidateAbs` is the repository root or lies inside it. */
+export function isInsideRoot(rootAbs: string, candidateAbs: string): boolean {
+  return isWithin(rootAbs, candidateAbs);
 }
 
-function hasTarMagic(buffer: Buffer): boolean {
-  return buffer.length >= 262 && buffer.toString('ascii', 257, 262) === 'ustar';
-}
-
-function detectArchive(buffer: Buffer, name: string): ArchiveKind | undefined {
-  if (hasZipMagic(buffer)) return 'zip';
-  const lower = name.toLowerCase();
-  if (buffer.length >= 2 && buffer[0] === 0x1f && buffer[1] === 0x8b) {
-    if (lower.endsWith('.tar.gz') || lower.endsWith('.tgz')) return 'tar.gz';
-  }
-  if (lower.endsWith('.tar') || hasTarMagic(buffer)) return 'tar';
-  return undefined;
-}
-
-function isSafeArchiveMember(name: string): boolean {
-  return name !== '' && !name.endsWith('/') && !name.includes('\u0000');
-}
-
-function scanArchiveMember(
-  archiveFile: string,
-  memberName: string,
-  data: Buffer,
-  depth: number,
-  options: ScanOptions,
-  budget: ArchiveBudget,
-): Finding[] {
-  const cleanName = memberName.replace(/\\/g, '/').replace(/^\/+/, '');
-  if (!isSafeArchiveMember(cleanName)) return [];
-  const file = `${archiveFile}!${cleanName}`;
-  const kind = detectArchive(data, cleanName);
-  if (kind !== undefined) {
-    const maxDepth = options.maxArchiveDepth ?? 3;
-    if (depth + 1 > maxDepth) {
-      return [
-        archiveLimit(
-          file,
-          `Nested archive exceeds maxArchiveDepth=${maxDepth}; not inspected`,
-          cleanName,
-        ),
-      ];
-    }
-    return scanArchiveBuffer(file, data, kind, depth + 1, options, budget);
-  }
-  if (data.includes(0)) return []; // binary member
-  return scanText(file, data.toString('utf8'), options);
-}
-
-function scanZipBuffer(
-  archiveFile: string,
-  buffer: Buffer,
-  depth: number,
-  options: ScanOptions,
-  budget: ArchiveBudget,
-): Finding[] {
-  const findings: Finding[] = [];
-  const maxMembers = options.maxArchiveMembers ?? 500;
-  const maxMemberBytes = options.maxArchiveMemberBytes ?? options.maxFileBytes ?? 2 * 1024 * 1024;
-  const maxTotalBytes = options.maxArchiveTotalBytes ?? 16 * 1024 * 1024;
-  const minEocd = Math.max(0, buffer.length - 22 - 0xffff);
-  let eocd = -1;
-  for (let i = buffer.length - 22; i >= minEocd; i--) {
-    if (buffer.readUInt32LE(i) === 0x06054b50) {
-      eocd = i;
-      break;
-    }
-  }
-  if (eocd < 0) {
-    return [archiveLimit(archiveFile, 'Zip archive has no end-of-central-directory record; not inspected', archiveFile)];
-  }
-  const entryCount = buffer.readUInt16LE(eocd + 10);
-  const cdSize = buffer.readUInt32LE(eocd + 12);
-  const cdOffset = buffer.readUInt32LE(eocd + 16);
-  if (entryCount === 0xffff || cdOffset === 0xffffffff || cdSize === 0xffffffff) {
-    return [archiveLimit(archiveFile, 'ZIP64 archives are not supported; not inspected', archiveFile)];
-  }
-  const cdEnd = cdOffset + cdSize;
-  if (cdOffset > buffer.length || cdEnd > buffer.length) {
-    return [archiveLimit(archiveFile, 'Zip central directory is outside the archive bounds; not inspected', archiveFile)];
-  }
-  let pos = cdOffset;
-  for (let index = 0; index < entryCount; index++) {
-    if (pos + 46 > cdEnd || buffer.readUInt32LE(pos) !== 0x02014b50) {
-      findings.push(archiveLimit(archiveFile, 'Zip central directory entry is malformed; remaining entries skipped', archiveFile));
-      break;
-    }
-    const flags = buffer.readUInt16LE(pos + 8);
-    const method = buffer.readUInt16LE(pos + 10);
-    const compressedSize = buffer.readUInt32LE(pos + 20);
-    const uncompressedSize = buffer.readUInt32LE(pos + 24);
-    const nameLength = buffer.readUInt16LE(pos + 28);
-    const extraLength = buffer.readUInt16LE(pos + 30);
-    const commentLength = buffer.readUInt16LE(pos + 32);
-    const localOffset = buffer.readUInt32LE(pos + 42);
-    const nameStart = pos + 46;
-    const nameEnd = nameStart + nameLength;
-    if (nameEnd > cdEnd) {
-      findings.push(archiveLimit(archiveFile, 'Zip central directory entry name is truncated; remaining entries skipped', archiveFile));
-      break;
-    }
-    const name = buffer.toString('utf8', nameStart, nameEnd);
-    pos = nameEnd + extraLength + commentLength;
-    if (name.endsWith('/')) continue;
-    if ((flags & 0x1) !== 0) {
-      findings.push(archiveLimit(`${archiveFile}!${name}`, 'Encrypted zip member skipped', name));
-      continue;
-    }
-    if (method !== 0 && method !== 8) {
-      findings.push(
-        archiveLimit(`${archiveFile}!${name}`, `Zip member uses unsupported compression method ${method}; skipped`, name),
-      );
-      continue;
-    }
-    if (budget.members + 1 > maxMembers) {
-      findings.push(
-        archiveLimit(archiveFile, `Archive exceeds the ${maxMembers} member inspection limit; remaining members skipped`, archiveFile),
-      );
-      break;
-    }
-    if (uncompressedSize > maxMemberBytes) {
-      findings.push(
-        archiveLimit(
-          `${archiveFile}!${name}`,
-          `Archive member exceeds the ${maxMemberBytes} byte member limit; skipped`,
-          name,
-        ),
-      );
-      continue;
-    }
-    if (localOffset + 30 > buffer.length || buffer.readUInt32LE(localOffset) !== 0x04034b50) {
-      findings.push(archiveLimit(`${archiveFile}!${name}`, 'Zip local file header is malformed; member skipped', name));
-      continue;
-    }
-    const dataStart = localOffset + 30 + buffer.readUInt16LE(localOffset + 26) + buffer.readUInt16LE(localOffset + 28);
-    const dataEnd = dataStart + compressedSize;
-    if (dataStart > buffer.length || dataEnd > buffer.length) {
-      findings.push(archiveLimit(`${archiveFile}!${name}`, 'Zip member data is truncated; skipped', name));
-      continue;
-    }
-    const compressed = buffer.subarray(dataStart, dataEnd);
-    let raw: Buffer;
-    try {
-      raw =
-        method === 0
-          ? compressed
-          : inflateRawSync(compressed, { maxOutputLength: maxMemberBytes });
-    } catch {
-      findings.push(
-        archiveLimit(
-          `${archiveFile}!${name}`,
-          `Zip member could not be decompressed within the ${maxMemberBytes} byte member limit; skipped`,
-          name,
-        ),
-      );
-      continue;
-    }
-    if (raw.length > maxMemberBytes) {
-      findings.push(
-        archiveLimit(
-          `${archiveFile}!${name}`,
-          `Archive member exceeds the ${maxMemberBytes} byte member limit; skipped`,
-          name,
-        ),
-      );
-      continue;
-    }
-    if (budget.bytes + raw.length > maxTotalBytes) {
-      findings.push(
-        archiveLimit(
-          archiveFile,
-          `Archive tree exceeds the ${maxTotalBytes} byte uncompressed limit; remaining members skipped`,
-          name,
-        ),
-      );
-      break;
-    }
-    budget.members++;
-    budget.bytes += raw.length;
-    findings.push(...scanArchiveMember(archiveFile, name, raw, depth, options, budget));
-  }
-  return findings;
-}
-
-function parseOctal(field: Buffer): number | null {
-  if (field.length > 0 && (field[0]! & 0x80) !== 0) {
-    let value = 0n;
-    for (let i = 1; i < field.length; i++) value = value * 256n + BigInt(field[i]!);
-    if (value > BigInt(Number.MAX_SAFE_INTEGER)) return null;
-    return Number(value);
-  }
-  const text = field.toString('ascii').replace(/\u0000.*$/, '').trim();
-  if (text === '') return 0;
-  if (!/^[0-7]+$/.test(text)) return null;
-  const value = Number.parseInt(text, 8);
-  return Number.isSafeInteger(value) ? value : null;
-}
-
-function scanTarBuffer(
-  archiveFile: string,
-  buffer: Buffer,
-  depth: number,
-  options: ScanOptions,
-  budget: ArchiveBudget,
-): Finding[] {
-  const findings: Finding[] = [];
-  const maxMembers = options.maxArchiveMembers ?? 500;
-  const maxMemberBytes = options.maxArchiveMemberBytes ?? options.maxFileBytes ?? 2 * 1024 * 1024;
-  const maxTotalBytes = options.maxArchiveTotalBytes ?? 16 * 1024 * 1024;
-  let pos = 0;
-  let pendingLongName: string | undefined;
-  while (pos + 512 <= buffer.length) {
-    const header = buffer.subarray(pos, pos + 512);
-    if (header.every((byte) => byte === 0)) break;
-    const size = parseOctal(header.subarray(124, 136));
-    if (size === null) {
-      findings.push(archiveLimit(archiveFile, 'Tar header has an invalid size field; remaining entries skipped', archiveFile));
-      break;
-    }
-    const type = String.fromCharCode(header[156] ?? 0);
-    const dataStart = pos + 512;
-    const dataEnd = dataStart + size;
-    const next = dataStart + Math.ceil(size / 512) * 512;
-    if (dataEnd > buffer.length) {
-      findings.push(archiveLimit(archiveFile, 'Tar member data is truncated; remaining entries skipped', archiveFile));
-      break;
-    }
-    if (type === 'L') {
-      pendingLongName = buffer.toString('utf8', dataStart, dataEnd).replace(/\u0000.*$/, '');
-      pos = next;
-      continue;
-    }
-    if (type === 'K' || type === 'x' || type === 'g') {
-      pos = next;
-      continue;
-    }
-    if (type === '0' || type === '\u0000' || type === '7') {
-      let nameField = header.toString('utf8', 0, 100).replace(/\u0000.*$/, '');
-      const prefix = header.toString('utf8', 345, 500).replace(/\u0000.*$/, '');
-      if (prefix !== '') nameField = `${prefix}/${nameField}`;
-      const name = pendingLongName ?? nameField;
-      pendingLongName = undefined;
-      if (isSafeArchiveMember(name)) {
-        if (budget.members + 1 > maxMembers) {
-          findings.push(
-            archiveLimit(archiveFile, `Archive exceeds the ${maxMembers} member inspection limit; remaining members skipped`, archiveFile),
-          );
-          break;
-        }
-        if (size > maxMemberBytes) {
-          findings.push(
-            archiveLimit(
-              `${archiveFile}!${name}`,
-              `Archive member exceeds the ${maxMemberBytes} byte member limit; skipped`,
-              name,
-            ),
-          );
-        } else if (budget.bytes + size > maxTotalBytes) {
-          findings.push(
-            archiveLimit(
-              archiveFile,
-              `Archive tree exceeds the ${maxTotalBytes} byte uncompressed limit; remaining members skipped`,
-              name,
-            ),
-          );
-          break;
-        } else {
-          budget.members++;
-          budget.bytes += size;
-          findings.push(
-            ...scanArchiveMember(archiveFile, name, buffer.subarray(dataStart, dataEnd), depth, options, budget),
-          );
-        }
-      }
-    } else {
-      pendingLongName = undefined;
-    }
-    pos = next;
-  }
-  return findings;
-}
-
-function scanArchiveBuffer(
-  archiveFile: string,
-  buffer: Buffer,
-  kind: ArchiveKind,
-  depth: number,
-  options: ScanOptions,
-  budget: ArchiveBudget,
-): Finding[] {
-  if (kind === 'zip') return scanZipBuffer(archiveFile, buffer, depth, options, budget);
-  if (kind === 'tar') return scanTarBuffer(archiveFile, buffer, depth, options, budget);
-  const maxTotalBytes = options.maxArchiveTotalBytes ?? 16 * 1024 * 1024;
-  let tar: Buffer;
-  try {
-    tar = gunzipSync(buffer, { maxOutputLength: maxTotalBytes });
-  } catch {
-    return [
-      archiveLimit(
-        archiveFile,
-        `Gzip tar archive could not be decompressed within the ${maxTotalBytes} byte uncompressed limit; skipped`,
-        archiveFile,
-      ),
-    ];
-  }
-  if (!hasTarMagic(tar)) {
-    return [archiveLimit(archiveFile, 'Gzip archive does not contain a tar stream; not inspected', archiveFile)];
-  }
-  return scanTarBuffer(archiveFile, tar, depth, options, budget);
+function toRepoPath(relPath: string): string {
+  return relPath.split('\\').join('/');
 }
 
 /**
- * Recursively scans a directory tree for malware indicators.
- * Skips binaries, symlinks, and ignored paths. Never follows symlinks.
- * Zip and tar archives (including nested ones, within the configured bounds)
- * are inspected member by member; member findings use `<archive>!<member>` as
- * the file path.
+ * Classifies the symbolic link at `relPath` without following its target.
+ *
+ * The raw target is resolved hop by hop against the link's directory (absolute
+ * targets are taken as-is). Every hop is checked against the repository root
+ * before it is inspected, and the real path of each hop's parent is checked
+ * too, so a directory symlink cannot smuggle resolution outside the workspace.
+ * Targets outside the root are reported as `external` and never read; missing
+ * targets are `broken`; cycles and chains longer than MAX_SYMLINK_CHAIN are
+ * `unresolved`. Returns undefined when `relPath` is not a readable symlink or
+ * escapes the root.
  */
-export function scanDirectory(rootDir: string, options: ScanOptions = {}): Finding[] {
+export function classifySymlink(rootDir: string, relPath: string): SymlinkReport | undefined {
+  const rootAbs = resolve(rootDir);
+  const linkAbs = resolve(rootAbs, relPath);
+  if (!isWithin(rootAbs, linkAbs) || linkAbs === rootAbs) return undefined;
+  let target: string;
+  try {
+    target = readlinkSync(linkAbs);
+  } catch {
+    return undefined;
+  }
+  let rootReal: string;
+  try {
+    rootReal = realpathSync(rootAbs);
+  } catch {
+    rootReal = rootAbs;
+  }
+  const base: SymlinkReport = {
+    path: toRepoPath(relative(rootAbs, linkAbs)),
+    target,
+    resolvedPath: null,
+    scope: 'internal',
+    broken: false,
+  };
+  const seen = new Set<string>([linkAbs]);
+  // A drive-qualified or UNC target on a platform where it is not absolute
+  // (e.g. a Windows path scanned on Linux) cannot be resolved against the
+  // repository and is never followed.
+  if (!isAbsolute(target) && (/^[A-Za-z]:[\\/]/.test(target) || target.startsWith('\\\\'))) {
+    return { ...base, scope: 'external' };
+  }
+  let current = isAbsolute(target) ? resolve(target) : resolve(dirname(linkAbs), target);
+  for (let depth = 0; depth < MAX_SYMLINK_CHAIN; depth++) {
+    if (!isWithin(rootAbs, current)) return { ...base, scope: 'external' };
+    try {
+      if (!isWithin(rootReal, realpathSync(dirname(current)))) {
+        return { ...base, scope: 'external' };
+      }
+    } catch {
+      // Missing parent: the lstat below reports the link as broken.
+    }
+    let stat;
+    try {
+      stat = lstatSync(current);
+    } catch {
+      return { ...base, broken: true };
+    }
+    if (!stat.isSymbolicLink()) {
+      return { ...base, resolvedPath: toRepoPath(relative(rootAbs, current)) || '.' };
+    }
+    if (seen.has(current)) return { ...base, scope: 'unresolved' }; // cycle
+    seen.add(current);
+    let next: string;
+    try {
+      next = readlinkSync(current);
+    } catch {
+      return { ...base, scope: 'unresolved' };
+    }
+    current = isAbsolute(next) ? resolve(next) : resolve(dirname(current), next);
+  }
+  return { ...base, scope: 'unresolved' };
+}
+
+/** Severity of a symlink report: external targets are medium, everything else low. */
+export function symlinkSeverity(report: SymlinkReport): Severity {
+  return report.scope === 'external' ? 'medium' : 'low';
+}
+
+/** Human-readable description of a symlink, used in annotations and summaries. */
+export function formatSymlink(report: SymlinkReport): string {
+  const where =
+    report.scope === 'external'
+      ? 'target outside the repository, not followed or scanned'
+      : report.scope === 'unresolved'
+        ? 'target could not be resolved (cyclic or too deep)'
+        : report.broken
+          ? 'broken link, target does not exist'
+          : 'target inside the repository, not followed or scanned';
+  return `${report.path}: symlink -> ${report.target} (${where})`;
+}
+
+/** Result of a scan: malware findings plus every symbolic link that was seen. */
+export interface ScanResult {
+  findings: Finding[];
+  symlinks: SymlinkReport[];
+}
+
+/**
+ * Recursively scans a directory tree for malware indicators and reports every
+ * symbolic link. Skips binaries and ignored paths. Symlinks are never
+ * followed: they are classified by target and reported instead.
+ */
+export function scanRepository(rootDir: string, options: ScanOptions = {}): ScanResult {
   const ignores = [...DEFAULT_IGNORE, ...(options.ignore ?? [])];
   const maxBytes = options.maxFileBytes ?? 2 * 1024 * 1024;
   const findings: Finding[] = [];
+  const symlinks: SymlinkReport[] = [];
 
   const walk = (dir: string): void => {
     for (const entry of readdirSync(dir, { withFileTypes: true })) {
       const full = join(dir, entry.name);
       const rel = relative(rootDir, full);
       if (isIgnored(rel, ignores)) continue;
-      if (entry.isSymbolicLink()) continue;
+      if (entry.isSymbolicLink()) {
+        const report = classifySymlink(rootDir, rel);
+        if (report !== undefined) symlinks.push(report);
+        continue;
+      }
       if (entry.isDirectory()) {
         walk(full);
         continue;
@@ -869,7 +668,12 @@ export function scanDirectory(rootDir: string, options: ScanOptions = {}): Findi
   };
 
   walk(rootDir);
-  return findings;
+  return { findings, symlinks };
+}
+
+/** Findings-only view of {@link scanRepository}, kept for existing callers. */
+export function scanDirectory(rootDir: string, options: ScanOptions = {}): Finding[] {
+  return scanRepository(rootDir, options).findings;
 }
 
 export interface HistoryScanOptions extends ScanOptions {
@@ -1048,6 +852,46 @@ export function renderFindingsSummaryMarkdown(
   return lines.join('\n');
 }
 
+/**
+ * Renders the symbolic links seen by a scan as a markdown table for the Action
+ * job summary. Returns an empty string when there are none, so callers can
+ * append it unconditionally.
+ */
+export function renderSymlinksSummaryMarkdown(symlinks: SymlinkReport[], maxRows = 50): string {
+  if (symlinks.length === 0) return '';
+  const external = symlinks.filter((symlink) => symlink.scope === 'external').length;
+  const lines: string[] = [
+    '## Symbolic links',
+    '',
+    `${symlinks.length} symbolic link(s), ${external} pointing outside the repository. ` +
+      'Links are reported, never followed or scanned.',
+    '',
+    '| Path | Target | Resolves to | Scope |',
+    '| --- | --- | --- | --- |',
+  ];
+  for (const symlink of symlinks.slice(0, maxRows)) {
+    const resolved =
+      symlink.resolvedPath ?? (symlink.scope === 'unresolved' ? '(unresolved)' : '(broken)');
+    lines.push(
+      `| ${escapeTableCell(symlink.path)} | ${escapeTableCell(symlink.target)} | ` +
+        `${escapeTableCell(resolved)} | ${symlink.scope}${symlink.broken ? ', broken' : ''} |`,
+    );
+  }
+  if (symlinks.length > maxRows) {
+    lines.push('', `…and ${symlinks.length - maxRows} more symbolic link(s) not shown.`);
+  }
+  return lines.join('\n');
+}
+
+/** One symbolic link in the machine-readable JSON report. */
+export interface JsonSymlinkReport {
+  path: string;
+  target: string;
+  resolvedPath: string | null;
+  scope: SymlinkScope;
+  broken: boolean;
+}
+
 /** One finding in the machine-readable JSON report. */
 export interface JsonReportFinding {
   file: string;
@@ -1063,23 +907,37 @@ export interface JsonReport {
   total: number;
   blocking: number;
   findings: JsonReportFinding[];
+  /** Present only when the scan reported symbolic links. */
+  symlinks?: JsonSymlinkReport[];
 }
 
 /**
  * Builds the JSON report for tooling. Each finding carries exactly file, line,
  * rule, severity, and message; snippets are left out so leaked secrets are
- * never copied into a report artifact. Findings keep scan order.
+ * never copied into a report artifact. Findings keep scan order. Symbolic
+ * links are added under `symlinks` only when present, so reports without them
+ * keep their existing shape.
  */
-export function buildJsonReport(findings: Finding[]): JsonReport {
-  return {
+export function buildJsonReport(findings: Finding[], symlinks: SymlinkReport[] = []): JsonReport {
+  const report: JsonReport = {
     version: 1,
     total: findings.length,
     blocking: findings.filter((finding) => isBlocking(finding)).length,
     findings: findings.map(({ file, line, rule, severity, message }) => ({ file, line, rule, severity, message })),
   };
+  if (symlinks.length > 0) {
+    report.symlinks = symlinks.map(({ path, target, resolvedPath, scope, broken }) => ({
+      path,
+      target,
+      resolvedPath,
+      scope,
+      broken,
+    }));
+  }
+  return report;
 }
 
 /** Serializes the JSON report (pretty-printed, trailing newline). */
-export function renderFindingsJson(findings: Finding[]): string {
-  return `${JSON.stringify(buildJsonReport(findings), null, 2)}\n`;
+export function renderFindingsJson(findings: Finding[], symlinks: SymlinkReport[] = []): string {
+  return `${JSON.stringify(buildJsonReport(findings, symlinks), null, 2)}\n`;
 }
